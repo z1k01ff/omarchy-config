@@ -1,0 +1,25 @@
+{
+  "schemaVersion": 1,
+  "id": "zik-pc.weather",
+  "name": "Weather and Fishing",
+  "version": "2.0.0",
+  "author": "z1k01ff",
+  "description": "Ten days of weather from the models most accurate for Lviv, a 30-day outlook, and a bite calendar for four fish",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "Weather and Fishing",
+    "description": "Ten days of weather from the models most accurate for Lviv, a 30-day outlook, and a bite calendar for four fish",
+    "category": "Info",
+    "allowMultiple": false,
+    "settingsForm": "weatherSettings"
+  },
+  "omarchy": {
+    "clonedFrom": "omarchy.weather"
+  },
+  "license": "MIT"
+}

@@ -1,0 +1,17 @@
+# setup-check: ssh -o BatchMode=yes -o ConnectTimeout=5 hetzner true
+# setup-hint: спершу додати SSH-ключ і Host hetzner у ~/.ssh/config та один раз увійти: ssh hetzner
+[Unit]
+Description=Reverse tunnel pc -> hetzner (ssh)
+StartLimitIntervalSec=0
+
+[Service]
+# Hetzner: 127.0.0.1:2202 -> ssh цього ПК. Ноутбук заходить через «ssh pc».
+ExecStart=/usr/bin/ssh -N -o BatchMode=yes -o ExitOnForwardFailure=yes \
+  -o ServerAliveInterval=15 -o ServerAliveCountMax=3 \
+  -R 127.0.0.1:2202:127.0.0.1:22 \
+  hetzner
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target

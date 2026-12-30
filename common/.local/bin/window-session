@@ -1,0 +1,259 @@
+#!/usr/bin/env python3
+"""Reopen the windows that were open before the last shutdown.
+
+  window-session run      restore the saved windows, then keep saving (autostart)
+  window-session watch    only keep saving, without restoring
+  window-session show     print the saved windows
+  window-session dry-run  print what a restore would launch
+
+Started from ~/.config/hypr/autostart.lua. Remove that line to turn it off.
+"""
+
+import configparser
+import fcntl
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+HOME = Path.home()
+STATE = Path(os.environ.get("XDG_STATE_HOME") or HOME / ".local/state") / "window-session"
+SAVED = STATE / "windows.json"
+
+INTERVAL = 15         # seconds between snapshots
+SETTLE = 30           # a snapshot is saved only once it is this old, so windows
+                      # closing one by one during shutdown never overwrite it
+RESTORE_TIMEOUT = 90  # how long to wait for the apps to open their windows
+TITLE_GRACE = 12      # how long to hold out for a matching title
+
+BROWSERS = {"google-chrome", "chromium", "brave-browser", "microsoft-edge"}
+TERMINALS = {"foot", "footclient", "alacritty", "kitty", "com.mitchellh.ghostty"}
+SHELLS = {"bash", "zsh", "fish", "sh"}
+WEBAPP = re.compile(r"^(?:chrome|chromium|brave|msedge)-(.+)-[^-]+$")
+
+
+def log(message):
+    print(f"window-session: {message}", flush=True)
+
+
+def clients():
+    result = subprocess.run(["hyprctl", "clients", "-j"], capture_output=True, text=True, timeout=10)
+    return [w for w in json.loads(result.stdout) if w["mapped"] and w["class"]]
+
+
+def dispatch(expression):
+    result = subprocess.run(["hyprctl", "dispatch", expression], capture_output=True, text=True, timeout=10)
+    if result.stdout.strip() != "ok":
+        log(f"{expression}: {result.stdout.strip()}")
+
+
+# --- saving ---------------------------------------------------------------
+
+def shell_directory(pid):
+    """Working directory of the shell running inside a terminal window."""
+    try:
+        children = Path(f"/proc/{pid}/task/{pid}/children").read_text().split()
+        for child in children:
+            if Path(f"/proc/{child}/comm").read_text().strip() in SHELLS:
+                return os.readlink(f"/proc/{child}/cwd")
+    except OSError:
+        pass
+    return None
+
+
+def snapshot():
+    windows = []
+    for w in clients():
+        if "screensaver" in w["class"].lower():
+            continue
+        entry = {
+            "class": w["class"],
+            "title": w["title"],
+            "workspace": w["workspace"]["name"],
+            "floating": w["floating"],
+            "at": w["at"],
+            "size": w["size"],
+            "fullscreen": w["fullscreen"],
+        }
+        if w["class"].lower() in TERMINALS:
+            entry["cwd"] = shell_directory(w["pid"])
+        windows.append(entry)
+    return windows
+
+
+def save(windows):
+    STATE.mkdir(parents=True, exist_ok=True)
+    temporary = SAVED.with_suffix(".tmp")
+    temporary.write_text(json.dumps(windows, ensure_ascii=False, indent=2))
+    temporary.chmod(0o600)
+    temporary.replace(SAVED)
+
+
+def load():
+    try:
+        return json.loads(SAVED.read_text())
+    except (OSError, ValueError):
+        return []
+
+
+def watch():
+    history = []
+    written = None
+    while True:
+        try:
+            history.append((time.monotonic(), snapshot()))
+        except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+            log(f"snapshot failed: {error}")
+        settled = [item for item in history if time.monotonic() - item[0] >= SETTLE]
+        if settled:
+            history = history[len(settled) - 1:]
+            if settled[-1][1] != written:
+                written = settled[-1][1]
+                save(written)
+        time.sleep(INTERVAL)
+
+
+# --- restoring ------------------------------------------------------------
+
+def desktop_entries():
+    data_dirs = [os.environ.get("XDG_DATA_HOME") or str(HOME / ".local/share")]
+    data_dirs += (os.environ.get("XDG_DATA_DIRS") or "/usr/local/share:/usr/share").split(":")
+    entries = {}
+    for directory in data_dirs:
+        for path in sorted(Path(directory, "applications").glob("*.desktop")):
+            if path.name in entries:
+                continue
+            parser = configparser.ConfigParser(interpolation=None, strict=False)
+            try:
+                parser.read(path, encoding="utf-8")
+                section = parser["Desktop Entry"]
+            except (configparser.Error, KeyError, UnicodeDecodeError):
+                continue
+            entries[path.name] = {
+                "id": path.name,
+                "exec": section.get("Exec", ""),
+                "wmclass": section.get("StartupWMClass", ""),
+            }
+    return list(entries.values())
+
+
+def launch_command(window, entries):
+    name = window["class"]
+    if name.lower() in BROWSERS:
+        return ["omarchy-launch-browser"]
+    if name.lower() in TERMINALS:
+        directory = window.get("cwd")
+        if not directory or not os.path.isdir(directory):
+            directory = str(HOME)
+        return ["omarchy-launch-terminal", f"--dir={directory}"]
+
+    webapp = WEBAPP.match(name)
+    if webapp:
+        host, _, path = webapp.group(1).partition("_")
+        for entry in entries:
+            if "webapp" in entry["exec"] and re.search(rf"https?://{re.escape(host)}(?=[/\s\"']|$)", entry["exec"]):
+                return ["gtk-launch", entry["id"]]
+        return ["omarchy-launch-webapp", f"https://{host}/{path.lstrip('_').replace('_', '/')}"]
+
+    for entry in entries:
+        if entry["id"].lower() == f"{name}.desktop".lower():
+            return ["gtk-launch", entry["id"]]
+    for entry in entries:
+        if entry["wmclass"].lower() == name.lower():
+            return ["gtk-launch", entry["id"]]
+    return None
+
+
+def plan(windows):
+    """Commands to run. Apps other than terminals reopen their own windows."""
+    entries = desktop_entries()
+    commands = []
+    for window in windows:
+        command = launch_command(window, entries)
+        if command is None:
+            log(f"no launcher known for {window['class']}, skipping")
+        elif window["class"].lower() in TERMINALS or command not in commands:
+            commands.append(command)
+    return commands
+
+
+def place(window, address):
+    target = f'window = "address:{address}"'
+    workspace = json.dumps(window["workspace"])
+    dispatch(f"hl.dsp.window.move({{ workspace = {workspace}, follow = false, {target} }})")
+    dispatch(f'hl.dsp.window.float({{ action = "{"on" if window["floating"] else "off"}", {target} }})')
+    if window["floating"]:
+        (width, height), (x, y) = window["size"], window["at"]
+        dispatch(f"hl.dsp.window.resize({{ x = {width}, y = {height}, {target} }})")
+        dispatch(f"hl.dsp.window.move({{ x = {x}, y = {y}, {target} }})")
+    if window["fullscreen"]:
+        mode = "maximized" if window["fullscreen"] == 1 else "fullscreen"
+        dispatch(f'hl.dsp.window.fullscreen({{ mode = "{mode}", action = "set", {target} }})')
+
+
+def restore():
+    waiting = load()
+    if not waiting:
+        log("nothing saved")
+        return
+    used = {w["address"] for w in clients()}
+    for command in plan(waiting):
+        log("launching " + shlex.join(command))
+        subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+        time.sleep(0.5)
+
+    started = time.monotonic()
+    first_seen = {}
+    while waiting and time.monotonic() - started < RESTORE_TIMEOUT:
+        time.sleep(1)
+        for w in clients():
+            if w["address"] in used:
+                continue
+            seen = first_seen.setdefault(w["address"], time.monotonic())
+            same = [s for s in waiting if s["class"] == w["class"]]
+            if w["class"].lower() in TERMINALS:
+                directory = shell_directory(w["pid"])
+                match = next((s for s in same if directory and s.get("cwd") == directory), None)
+            else:
+                match = next((s for s in same if s["title"] == w["title"]), None)
+            if match is None and same and (len(same) == 1 or time.monotonic() - seen > TITLE_GRACE):
+                match = same[0]
+            if match:
+                place(match, w["address"])
+                used.add(w["address"])
+                waiting.remove(match)
+    for window in waiting:
+        log(f"window did not come back: {window['class']}")
+
+
+def main():
+    action = sys.argv[1] if len(sys.argv) == 2 else ""
+    if action == "show":
+        print(json.dumps(load(), ensure_ascii=False, indent=2))
+    elif action == "dry-run":
+        for command in plan(load()):
+            print(shlex.join(command))
+    elif action in ("run", "watch"):
+        STATE.mkdir(parents=True, exist_ok=True)
+        lock = open(STATE / "lock", "w")
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            sys.exit("window-session: already running")
+        if action == "run":
+            try:
+                restore()
+            except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+                log(f"restore failed: {error}")
+        watch()
+    else:
+        sys.exit(__doc__.strip())
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,6 @@
+amdsmi
+rocminfo
+rocm-smi-lib
+superwhisper-bin
+usbmuxd
+vulkan-radeon

@@ -1,0 +1,5 @@
+#!/bin/bash
+# The installer window. Without a desktop to draw on, the same thing in text.
+REPO=$(cd "$(dirname "$(realpath "$0")")" && pwd)
+if [[ -z ${WAYLAND_DISPLAY:-} ]] || ! command -v quickshell >/dev/null; then exec "$REPO/sync" setup "$@"; fi
+exec quickshell -n -p "$REPO/installer/shell.qml" >/dev/null 2>&1

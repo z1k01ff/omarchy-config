@@ -1,0 +1,7 @@
+[Unit]
+Description=Record memory use
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/memory-log
+Nice=10

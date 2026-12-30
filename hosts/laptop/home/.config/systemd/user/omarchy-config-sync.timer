@@ -1,0 +1,9 @@
+[Unit]
+Description=Перевіряти нові налаштування Omarchy кожні 15 хвилин
+
+[Timer]
+OnStartupSec=2min
+OnCalendar=*:0/15
+
+[Install]
+WantedBy=timers.target

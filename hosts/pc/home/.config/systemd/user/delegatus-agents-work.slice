@@ -1,0 +1,8 @@
+[Unit]
+Description=Delegatus test and pipeline workloads
+
+[Slice]
+CPUAccounting=yes
+CPUWeight=100
+CPUQuota=900%
+CPUQuotaPeriodSec=20ms

@@ -1,0 +1,22 @@
+# setup-check: [[ -x ~/.bun/bin/bun && -d ~/.local/share/delegatus-src ]]
+# setup-hint: спершу встановити bun і Delegatus у ~/.local/share/delegatus-src
+[Unit]
+Description=Delegatus (GitHub clone)
+StartLimitIntervalSec=600
+StartLimitBurst=5
+
+[Service]
+Type=simple
+WorkingDirectory=%h/.local/share/delegatus-src
+ExecStart=%h/.bun/bin/bun %h/.local/share/delegatus-src/bin/cli.mjs --no-open --port 8898
+Environment="PATH=%h/.bun/bin:%h/.local/state/omarchy/agent-accounts/bin:/usr/share/omarchy/bin:%h/.local/share/mise/shims:%h/.local/bin:/usr/local/bin:/usr/bin"
+Environment="BUN_INSTALL=%h/.bun"
+Restart=on-failure
+RestartSec=5
+KillMode=process
+TimeoutStopSec=120
+OOMPolicy=continue
+OOMScoreAdjust=100
+
+[Install]
+WantedBy=default.target

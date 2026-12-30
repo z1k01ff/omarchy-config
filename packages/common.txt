@@ -1,0 +1,7 @@
+claude-code
+claude-desktop
+firefox
+github-cli
+obs-studio
+proton-vpn-gtk-app
+telegram-desktop

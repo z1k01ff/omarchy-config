@@ -1,0 +1,33 @@
+#!/bin/bash
+# Snap the active window to the left or right half of its monitor.
+# Usage: window-snap left|right
+
+side="$1"
+gap=10
+
+monitor=$(hyprctl monitors -j | jq '.[] | select(.focused)')
+read -r mx my mw mh scale rl rt rr rb < <(jq -r '[.x, .y, .width, .height, .scale, .reserved[]] | @tsv' <<<"$monitor")
+
+# Logical size of the usable area (minus the bar and other reserved space).
+read -r w h < <(awk -v w="$mw" -v h="$mh" -v s="$scale" -v l="$rl" -v t="$rt" -v r="$rr" -v b="$rb" \
+  'BEGIN { printf "%d %d\n", w / s - l - r, h / s - t - b }')
+
+half_w=$(( (w - 3 * gap) / 2 ))
+height=$(( h - 2 * gap ))
+y=$(( my + rt + gap ))
+
+case "$side" in
+  left)  x=$(( mx + rl + gap )) ;;
+  right) x=$(( mx + rl + 2 * gap + half_w )) ;;
+  *) echo "Usage: window-snap left|right" >&2; exit 1 ;;
+esac
+
+address=$(hyprctl activewindow -j | jq -r '.address')
+[[ -z $address || $address == null ]] && exit 0
+
+hyprctl eval "
+  local win = 'address:$address'
+  hl.dispatch(hl.dsp.window.float({ action = 'enable', window = win }))
+  hl.dispatch(hl.dsp.window.resize({ x = $half_w, y = $height, relative = false, window = win }))
+  hl.dispatch(hl.dsp.window.move({ x = $x, y = $y, relative = false, window = win }))
+" >/dev/null

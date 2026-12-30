@@ -1,0 +1,160 @@
+#!/usr/bin/python3 -I
+"""One log of what happens on the desktop, for finding bugs afterwards.
+
+Records window events from Hyprland, notifications and the clicks on them, the
+Omarchy shell's log, and warnings and errors from everything else. The text of
+notifications and window titles are never written.
+
+  desktop-log run       record (desktop-log.service does this)
+  desktop-log [N]       show the last N lines (default 100)
+  desktop-log -f        follow
+
+Kept in ~/.local/state/desktop-log, at most 60 MB; the oldest part goes first.
+"""
+import glob, json, logging, logging.handlers, os, socket, subprocess, sys, threading, time
+
+HOME = os.path.expanduser("~")
+DIR = os.path.join(os.environ.get("XDG_STATE_HOME") or HOME + "/.local/state", "desktop-log")
+FILE = os.path.join(DIR, "desktop.log")
+RUNTIME = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+
+# Events that carry a window address first, and what else is worth keeping.
+WINDOW_EVENTS = {"activewindowv2", "urgent", "closewindow", "movewindowv2", "openwindow",
+                 "changefloatingmode", "minimized", "pin", "bell", "kill"}
+OTHER_EVENTS = {"workspacev2", "focusedmonv2", "activespecialv2", "fullscreen", "monitoraddedv2",
+                "monitorremovedv2", "configreloaded", "submap", "screencast", "activelayout",
+                "openlayer", "closelayer",
+                "custom"}  # sent by our own Hyprland config, such as edge-snap.lua
+# These write thousands of routine lines an hour, and keep them in the journal.
+NOISY = {"bun"}
+
+log = logging.getLogger("desktop")
+
+
+def write(source, text):
+    log.info("%-7s %s", source, " ".join(str(text).split())[:600])
+
+
+def forever(source, work):
+    """Runs a recorder again after it ends, such as when the shell restarts."""
+    while True:
+        try:
+            work()
+        except Exception as error:
+            write("log", f"{source} recorder failed: {type(error).__name__}: {error}")
+        time.sleep(3)
+
+
+# ---------------------------------------------------------------- Hyprland
+def hypr_dir():
+    signature = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE", "")
+    path = f"{RUNTIME}/hypr/{signature}"
+    if signature and os.path.exists(path + "/.socket2.sock"):
+        return path
+    found = sorted(glob.glob(f"{RUNTIME}/hypr/*/.socket2.sock"), key=os.path.getmtime)
+    return os.path.dirname(found[-1])
+
+
+def hyprland():
+    path = hypr_dir()
+    names = {}
+
+    def learn():
+        with socket.socket(socket.AF_UNIX) as ask:
+            ask.settimeout(5)
+            ask.connect(path + "/.socket.sock")
+            ask.sendall(b"j/clients")
+            answer = b"".join(iter(lambda: ask.recv(65536), b""))
+        for window in json.loads(answer):
+            names[window["address"].removeprefix("0x")] = window["class"]
+
+    learn()
+    with socket.socket(socket.AF_UNIX) as events:
+        events.connect(path + "/.socket2.sock")
+        write("hypr", "recording")
+        for line in events.makefile(encoding="utf-8", errors="replace"):
+            event, _, data = line.rstrip("\n").partition(">>")
+            if event in WINDOW_EVENTS:
+                address, _, rest = data.partition(",")
+                if event == "openwindow":  # workspace, class, title
+                    workspace, _, rest = rest.partition(",")
+                    names[address] = rest.split(",", 1)[0]
+                    rest = f"workspace={workspace}"
+                if address and address not in names:
+                    learn()
+                write("hypr", f"{event} {names.get(address, '?')} 0x{address} {rest}" if address else f"{event} none")
+                if event == "closewindow":
+                    names.pop(address, None)
+            elif event in OTHER_EVENTS and not data.startswith("hl-virtual-keyboard"):
+                write("hypr", f"{event} {data}")
+    write("hypr", "Hyprland closed the event socket")
+
+
+# ----------------------------------------------------------- notifications
+def notifications():
+    name = "org.freedesktop.Notifications"
+    command = ["busctl", "--user", "monitor", "--json=short",
+               f"--match=type='method_call',interface='{name}',member='Notify'",
+               f"--match=type='method_call',interface='{name}',member='CloseNotification'",
+               f"--match=type='signal',interface='{name}'"]
+    for line in lines(command):
+        message = json.loads(line)
+        member = message.get("member")
+        data = (message.get("payload") or {}).get("data") or []
+        if member == "Notify" and len(data) >= 8:
+            # Only the ids of its actions: their labels can quote a message.
+            write("notify", f"new from {data[0]!r} sender={message.get('sender')} replaces={data[1]} "
+                            f"actions={data[5][::2]} timeout={data[7]}")
+        elif member == "ActionInvoked":
+            write("notify", f"clicked id={data[0]} action={data[1]!r}")
+        elif member == "NotificationClosed":
+            reason = {1: "expired", 2: "dismissed", 3: "closed by app"}.get(data[1], data[1])
+            write("notify", f"closed id={data[0]} {reason}")
+        elif member in ("ActivationToken", "CloseNotification"):
+            write("notify", f"{member} id={data[0]}")
+
+
+# ----------------------------------------------------------------- journal
+def journal():
+    fields = "SYSLOG_IDENTIFIER,_COMM,PRIORITY,MESSAGE"
+    for line in lines(["journalctl", "-f", "-n", "0", "-o", "json", f"--output-fields={fields}"]):
+        entry = json.loads(line)
+        who = entry.get("SYSLOG_IDENTIFIER") or entry.get("_COMM") or "?"
+        text = entry.get("MESSAGE")
+        if who in NOISY or not isinstance(text, str):
+            continue
+        if who == "omarchy-shell":
+            if "OpenType support missing" not in text:
+                write("shell", text)
+        elif int(entry.get("PRIORITY", 6)) <= 4:
+            write("journal", f"{who}: {text}")
+
+
+def lines(command):
+    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                          encoding="utf-8", errors="replace") as process:
+        yield from process.stdout
+
+
+def run():
+    os.umask(0o077)
+    os.makedirs(DIR, exist_ok=True)
+    handler = logging.handlers.RotatingFileHandler(FILE, maxBytes=10_000_000, backupCount=5, encoding="utf-8")
+    handler.setFormatter(logging.Formatter("%(asctime)s.%(msecs)03d %(message)s", "%F %T"))
+    log.addHandler(handler)
+    log.setLevel(logging.INFO)
+    write("log", "started")
+    for work in (hyprland, notifications, journal):
+        threading.Thread(target=forever, args=(work.__name__, work), daemon=True).start()
+    threading.Event().wait()
+
+
+argument = sys.argv[1] if len(sys.argv) > 1 else "100"
+if argument == "run":
+    run()
+elif argument == "-f":
+    os.execvp("tail", ["tail", "-n", "40", "-F", FILE])
+elif argument.isdigit():
+    os.execvp("tail", ["tail", "-n", argument, FILE])
+else:
+    sys.exit(__doc__)

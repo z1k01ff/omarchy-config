@@ -1,0 +1,61 @@
+#!/bin/bash
+# Appends one line a minute about memory use, plus a line for every process the
+# kernel killed for lack of memory. Run by memory-log.timer.
+set -uo pipefail
+export LC_ALL=C
+dir="${XDG_STATE_HOME:-$HOME/.local/state}/memory-log"
+log="$dir/memory.log"
+mkdir -p "$dir"
+now=$(date '+%F %T')
+
+mem=$(awk '/^MemTotal/{t=$2} /^MemAvailable/{a=$2} /^SwapTotal/{st=$2} /^SwapFree/{sf=$2}
+  END{printf "available=%.1fG/%.1fG swap=%.1fG", a/1048576, t/1048576, (st-sf)/1048576}' /proc/meminfo)
+stall=$(awk '/^some/{sub("avg60=","",$3); print $3}' /proc/pressure/memory)
+top=$(ps -eo rss=,comm= | awk '{r=$1; $1=""; sub(/^ /,""); a[$0]+=r} END{for(i in a) printf "%d %s\n", a[i]/1024, i}' |
+  sort -rn | head -6 | awk '{m=$1; $1=""; sub(/^ /,""); printf "%s%s:%sM", (NR>1?", ":""), $0, m}')
+
+# The three largest processes of a group: size, script name and project folder.
+# Only the script's name is kept, never the full command line.
+heaviest() {
+  local pids
+  pids=$(find "$1" -name cgroup.procs -exec cat {} + 2>/dev/null | sort -un | paste -sd,)
+  [[ -n $pids ]] || return 0
+  ps -o rss=,pid=,comm= -p "$pids" | sort -rn | head -3 | while read -r rss pid comm; do
+    script=""
+    while IFS= read -r -d '' arg; do
+      [[ $arg =~ ^[^=[:space:]]+\.(mjs|cjs|js|ts|tsx|py|sh)$ ]] && script=" ${arg##*/}" && break
+    done 2>/dev/null <"/proc/$pid/cmdline"
+    cwd=$(readlink "/proc/$pid/cwd" 2>/dev/null)
+    printf '%sM %s%s in %s; ' "$((rss / 1024))" "$comm" "$script" "${cwd/#$HOME/\~}"
+  done
+}
+
+# Agents using 80% or more of their own memory limit.
+near=""
+while IFS= read -r file; do
+  read -r max <"$file" || continue
+  [[ $max == max ]] && continue
+  read -r cur <"${file%max}current" || continue
+  if ((cur * 100 / max >= ${MEMORY_LOG_NEAR:-80})); then
+    group=$(dirname "$file")
+    near+=" $(basename "$group" .scope)=$((cur / 1048576))/$((max / 1048576))M [$(heaviest "$group")]"
+  fi
+done < <(find "/sys/fs/cgroup/user.slice/user-$UID.slice/user@$UID.service/delegatus.slice" -maxdepth 4 -name memory.max 2>/dev/null)
+
+printf '%s %s stall60=%s%% top: %s%s\n' "$now" "$mem" "$stall" "$top" "${near:+ | NEAR LIMIT:$near}" >>"$log"
+
+# Kernel kills since the previous run.
+journalctl -k -b --no-pager -o short-iso --cursor-file="$dir/cursor" 2>/dev/null |
+  awk '/oom-kill:constraint=/ {
+      scope = ($0 ~ /CONSTRAINT_MEMCG/) ? "own limit of a group" : "whole computer"
+      g=""; if (match($0, /oom_memcg=[^,]*/)) { g=substr($0,RSTART,RLENGTH); sub(/.*\//,"",g) }
+    }
+    /[Oo]ut of memory: Killed process/ {
+      match($0, /Killed process [0-9]+ \([^)]*\)/)
+      print $1, "KILLED:", substr($0,RSTART+7,RLENGTH-7), "- ran out of:", scope, g
+    }' >>"$log"
+
+# Keep the log small.
+if (($(stat -c %s "$log") > 5242880)); then
+  tail -c 3145728 "$log" | tail -n +2 >"$log.tmp" && mv "$log.tmp" "$log"
+fi

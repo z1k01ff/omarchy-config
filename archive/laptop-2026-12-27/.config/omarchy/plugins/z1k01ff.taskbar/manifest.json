@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "id": "z1k01ff.taskbar",
+  "name": "Taskbar",
+  "version": "1.0.0",
+  "author": "z1k01ff",
+  "description": "Icons of the open windows, Windows-style: click to bring a window to the front, middle-click to close",
+  "kinds": ["bar-widget"],
+  "entryPoints": { "barWidget": "Taskbar.qml" },
+  "barWidget": {
+    "displayName": "Taskbar",
+    "description": "Icons of the open windows; click brings one to the front",
+    "category": "Compositor",
+    "allowMultiple": false,
+    "defaultSection": "left"
+  }
+}

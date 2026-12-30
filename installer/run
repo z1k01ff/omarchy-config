@@ -1,0 +1,42 @@
+#!/bin/bash
+# What the buttons of the window do: run <install|update|rollback|uninstall> [computer]
+# The work goes on by itself, writing to a log, so closing the window or a
+# restart of the desktop cannot cut it short. The last line is "::exit <code>".
+REPO=$(cd "$(dirname "$(realpath "$0")")/.." && pwd)
+STATE="$HOME/.local/state/omarchy-config"; LOG="$STATE/installer.log"
+export SYNC_YES=1 GIT_TERMINAL_PROMPT=0
+
+if [[ $1 == --work ]]; then
+  shift
+  exec 8>"$STATE/installer.work"; flock 8
+  # 8>&- : the desktop restarted on the way must not inherit the lock.
+  case $1 in
+    install) "$REPO/sync" setup "$2" ;;
+    update) "$REPO/sync" auto && echo "OK: $(git -C "$REPO" log -1 --format='%h %s')" ;;
+    rollback) "$REPO/sync" restore ;;
+    uninstall) "$REPO/sync" uninstall ;;
+  esac 2>&1 8>&- | tee -a "$LOG" 8>&-
+  echo "::exit ${PIPESTATUS[0]}" >>"$LOG"
+  exit
+fi
+
+case $1 in install | update | rollback | uninstall) ;; *) exit 2 ;; esac
+[[ $1 != install || $2 =~ ^[a-z0-9][a-z0-9-]*$ ]] || exit 2
+mkdir -p "$STATE"
+flock -n "$STATE/installer.work" true || { echo "Уже працює."; echo "::exit 1"; exit; }
+: >"$LOG"
+start=("$REPO/installer/run")
+# Installing programs asks for the password, and that belongs in a terminal.
+missing=$(OMARCHY_HOST=$([[ -d $REPO/hosts/${2:-/} ]] && echo "$2") "$REPO/sync" status 2>/dev/null | sed -n 's/^missing=//p')
+if [[ $1 == install && -n ${missing// /} ]]; then
+  echo "Термінал спитає пароль, щоб поставити програми." >>"$LOG"
+  start=(xdg-terminal-exec "$REPO/installer/run")
+fi
+setsid "${start[@]}" --work "$@" >/dev/null 2>&1 &
+tail -n +1 -f "$LOG" & reader=$!
+# Done when the last line is there, or when a closed terminal took the work with it.
+SECONDS=0
+until grep -q '^::exit ' "$LOG" || { ((SECONDS > 15)) && flock -n "$STATE/installer.work" true; }; do sleep 0.3; done
+sleep 0.5
+kill $reader
+grep -q '^::exit ' "$LOG" || echo "::exit 1"

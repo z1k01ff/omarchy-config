@@ -1,0 +1,124 @@
+#!/usr/bin/python3 -I
+"""Keep every keyboard, and the window being typed in, on the same layout.
+
+Hyprland keeps a layout per device and tells a window that gets focus the layout
+of the device used last. After a window that types through fcitx5 (Claude, Chrome)
+that is the wrong one: either fcitx5's virtual keyboard, which starts in English,
+or, once that is gone, the last device in the list, such as the power button. The
+next window (Telegram) then types English while the bar and the real keyboard say
+Ukrainian. So keep all devices on one layout, and repeat it to a window that has
+just got focus.
+
+Started by layout-sync.service.
+"""
+import glob, json, os, socket, sys, time
+
+RUNTIME = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+
+
+def hypr_dir():
+    signature = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE", "")
+    path = f"{RUNTIME}/hypr/{signature}"
+    if signature and os.path.exists(path + "/.socket2.sock"):
+        return path
+    found = sorted(glob.glob(f"{RUNTIME}/hypr/*/.socket2.sock"), key=os.path.getmtime)
+    return os.path.dirname(found[-1]) if found else sys.exit("Hyprland is not running")
+
+
+PATH = hypr_dir()
+FCITX = "hl-virtual-keyboard-fcitx5"
+
+
+def request(text):
+    with socket.socket(socket.AF_UNIX) as ask:
+        ask.settimeout(5)
+        ask.connect(PATH + "/.socket.sock")
+        ask.sendall(text.encode())
+        return b"".join(iter(lambda: ask.recv(65536), b"")).decode(errors="replace")
+
+
+def keyboards():
+    """The real ones by name, and fcitx5's virtual one if it is there."""
+    found = {k["name"]: k for k in json.loads(request("j/devices"))["keyboards"]}
+    return ({name: k for name, k in found.items() if not name.startswith("hl-virtual-keyboard")},
+            found.get(FCITX))
+
+
+class Sync:
+    def __init__(self):
+        self.typed = None   # the keyboard that switched last
+        self.index = 0      # and the layout it is on
+        self.known = {}     # name: address, to notice one plugged in again
+        self.echoes = {}    # name: when we switched it, to skip the event that causes
+
+    def align(self, now, names):
+        """Move these keyboards to the current layout."""
+        like = now.get(self.typed)
+        for name in names:
+            keyboard = now[name]
+            if keyboard["active_layout_index"] == self.index:
+                continue
+            if like and keyboard["layout"] != like["layout"]:
+                continue  # its own list, where the index means something else
+            self.echoes[name] = time.monotonic()
+            answer = request(f"switchxkblayout {name} {self.index}").strip()
+            if answer != "ok":
+                self.echoes.pop(name)
+                print(f"<4>{name}: {answer}", flush=True)
+        self.known = {name: k["address"] for name, k in now.items()}
+
+    def start(self):
+        now, _ = keyboards()
+        # Only a keyboard someone typed on is ever past the first layout.
+        self.typed = max(now, key=lambda name: now[name]["active_layout_index"], default=None)
+        self.follow(now)
+
+    def follow(self, now):
+        if self.typed in now:
+            self.index = now[self.typed]["active_layout_index"]
+        self.align(now, now)
+
+    def switched(self, name):
+        if time.monotonic() - self.echoes.pop(name, -9) < 1:
+            return
+        now, _ = keyboards()
+        if name in now:
+            self.typed = name
+            self.follow(now)
+
+    def focused(self):
+        now, fcitx = keyboards()
+        # Hyprland does not announce a new keyboard, and it starts in English.
+        self.align(now, [n for n, k in now.items() if self.known.get(n) != k["address"]])
+        if fcitx:
+            # While it exists only its own changes reach the window directly.
+            if fcitx["active_layout_index"] == self.index or \
+                    request(f"switchxkblayout {FCITX} {self.index}").strip() == "ok":
+                return
+        # Hyprland sends the layout only when it changes: step away and back, in
+        # one request, so that no key can come in between.
+        if self.typed in now and "," in now[self.typed]["layout"]:
+            away = 0 if self.index else 1
+            request(f"[[BATCH]]switchxkblayout {self.typed} {away};switchxkblayout {self.typed} {self.index}")
+
+
+def main():
+    sync = Sync()
+    with socket.socket(socket.AF_UNIX) as events:
+        events.connect(PATH + "/.socket2.sock")
+        sync.start()
+        window = None
+        for line in events.makefile(encoding="utf-8", errors="replace"):
+            event, _, data = line.rstrip("\n").partition(">>")
+            if event == "activelayout":
+                sync.switched(data.partition(",")[0])
+            elif event == "activewindowv2" and data != window:
+                window = data
+                sync.focused()
+            elif event in ("openlayer", "closelayer"):  # menus take the keyboard and give it back
+                sync.focused()
+            elif event == "configreloaded":
+                sync.follow(keyboards()[0])
+
+
+main()

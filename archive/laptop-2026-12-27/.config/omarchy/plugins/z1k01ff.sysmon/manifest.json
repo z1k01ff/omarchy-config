@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "id": "z1k01ff.sysmon",
+  "name": "System load",
+  "version": "1.0.0",
+  "author": "z1k01ff",
+  "description": "CPU, RAM and running Claude sessions; click opens btop",
+  "kinds": ["bar-widget"],
+  "entryPoints": { "barWidget": "SysMon.qml" },
+  "barWidget": {
+    "displayName": "System load",
+    "description": "CPU, RAM and running Claude sessions; click opens btop",
+    "category": "System",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}

@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "id": "zik-pc.edge-snap",
+  "name": "Edge Snap Preview",
+  "version": "1.0.0",
+  "author": "zik-pc",
+  "description": "Outlines where a window dragged to a screen edge will land",
+  "kinds": [
+    "service"
+  ],
+  "entryPoints": {
+    "service": "Preview.qml"
+  }
+}

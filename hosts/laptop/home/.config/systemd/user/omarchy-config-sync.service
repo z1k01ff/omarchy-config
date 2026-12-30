@@ -1,0 +1,9 @@
+[Unit]
+Description=Забрати налаштування Omarchy з GitHub і поставити їх
+
+[Service]
+Type=oneshot
+ExecStart=%h/Projects/omarchy-config/sync auto
+# Не вбивати програми, які перезапускає зміна теми чи панелі.
+KillMode=process
+TimeoutStartSec=5min

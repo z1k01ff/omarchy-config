@@ -1,0 +1,330 @@
+#!/bin/bash
+# Налаштування Omarchy для ПК і ноутбука. ПК — еталон інтерфейсу.
+#   ./sync diff           що відрізняється між репо і цим комп'ютером
+#   ./sync save           забрати налаштування з комп'ютера в репо (без коміту)
+#   ./sync apply          поставити налаштування з репо на цей комп'ютер
+#   ./sync restore [час]  повернути файли, замінені останнім (або вказаним) apply
+#   ./sync uninstall      прибрати все й повернути файли, які були до першого встановлення
+#   ./sync setup [ім'я]   новий комп'ютер: вибір, програми, налаштування, сервіси
+#   ./sync packages       які програми зі списку ще не встановлені
+#   ./sync auto [on|off]  забрати нове з GitHub і поставити; on/off — робити це за таймером (ноутбук)
+set -euo pipefail
+REPO=$(cd "$(dirname "$(realpath "$0")")" && pwd)
+STATE="$HOME/.local/state/omarchy-config"
+BACKUPS="$STATE/backup"
+export OMARCHY_PATH=${OMARCHY_PATH:-/usr/share/omarchy}
+export PATH="$OMARCHY_PATH/bin:$PATH" XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$UID}
+
+host=${OMARCHY_HOST:-}
+if [[ -z $host ]]; then
+  for f in "$REPO"/hosts/*/hostname; do
+    [[ $(<"$f") == "$(uname -n)" ]] && host=$(basename "$(dirname "$f")")
+  done
+fi
+# SYNC_YES=1 — відповідати «так» без запитань: так працює вікно ./install.
+ask() { local a; [[ -z ${SYNC_YES:-} ]] || { echo "т"; return; }; read -rp "$1" a || { echo; echo "Скасовано." >&2; exit 1; }; echo "$a"; }
+# Який це комп'ютер: наявний (тоді він замінює старий) чи новий, що забиратиме спільне з ПК.
+choose_host() {
+  local names n pick
+  names=$(cd "$REPO/hosts" && ls)
+  pick=${1:-$host}
+  if [[ -z $pick ]]; then
+    echo "Який це комп'ютер?"; n=0
+    for h in $names; do n=$((n + 1)); echo "  $n) $h — замість «$(<"$REPO/hosts/$h/hostname")»"; done
+    echo "  $((n + 1))) новий, поруч із наявними"
+    pick=$(ask "Номер: ")
+    [[ $pick =~ ^[0-9]+$ ]] && ((pick >= 1 && pick <= n + 1)) || { echo "Немає такого варіанта." >&2; exit 1; }
+    if ((pick == n + 1)); then pick=$(ask "Коротка назва (латиницею, напр. office): "); else pick=$(sed -n "${pick}p" <<<"$names"); fi
+  fi
+  [[ $pick =~ ^[a-z0-9][a-z0-9-]*$ && $pick != common ]] || { echo "Назва — лише малі латинські літери, цифри й дефіс." >&2; exit 1; }
+  if [[ -d $REPO/hosts/$pick ]]; then
+    if [[ $(<"$REPO/hosts/$pick/hostname") != "$(uname -n)" ]]; then
+      echo "«$pick» тепер буде цей комп'ютер. Старий («$(<"$REPO/hosts/$pick/hostname")») більше не синхронізуватиметься."
+      [[ $(ask "Продовжити? [т/н] ") =~ ^[тТyYдД] ]] || { echo "Скасовано." >&2; exit 1; }
+    fi
+  else
+    [[ $(ask "Створити новий комп'ютер «$pick»? [т/н] ") =~ ^[тТyYдД] ]] || { echo "Скасовано." >&2; exit 1; }
+    local home="$REPO/hosts/$pick/home/.config"
+    mkdir -p "$home"/{hypr,systemd/user}
+    echo "-- Налаштування лише комп'ютера «$pick»." >"$home/hypr/device.lua"
+    cp "$REPO"/hosts/laptop/home/.config/systemd/user/omarchy-config-sync.* "$home/systemd/user/"
+    : >"$REPO/packages/$pick.txt"
+  fi
+  # Та сама машина не може бути двома комп'ютерами одразу.
+  for f in "$REPO"/hosts/*/hostname; do
+    [[ $f == "$REPO/hosts/$pick/hostname" || $(<"$f") != "$(uname -n)" ]] || { echo "Цей комп'ютер уже записано як «$(basename "$(dirname "$f")")»." >&2; exit 1; }
+  done
+  [[ $(cat "$REPO/hosts/$pick/hostname" 2>/dev/null) == "$(uname -n)" ]] || uname -n >"$REPO/hosts/$pick/hostname"
+  host=$pick
+}
+if [[ ${1:-} == setup || ${1:-} == apply ]]; then
+  [[ -f $OMARCHY_PATH/shell/shell.qml ]] || { echo "Тут немає Omarchy, а ці налаштування лише для неї. На чистий Arch спершу поставте Omarchy: https://omarchy.org" >&2; exit 1; }
+  version=$(omarchy-version 2>/dev/null || echo 0)
+  [[ $(printf '%s\n' 4.6 "$version" | sort -V | head -1) == 4.6 ]] || { echo "Потрібна Omarchy 4.6 або новіша, а тут $version. Оновити: omarchy update" >&2; exit 1; }
+fi
+[[ ${1:-} != setup ]] || choose_host "${2:-}"
+[[ ${1:-} == status || ( -n $host && -d $REPO/hosts/$host ) ]] || {
+  echo "Невідомий комп'ютер «$(uname -n)». Запустіть ./sync setup." >&2; exit 1; }
+
+WORK=$(mktemp -d); trap 'rm -rf "$WORK"' EXIT
+STAGE="$WORK/stage"
+# Готовий набір файлів для цього комп'ютера: спільні, поверх них — власні.
+stage() { # <репо> <куди>
+  mkdir -p "$2"
+  cp -a "$1/common/." "$2/"
+  [[ -z $host ]] || cp -a "$1/hosts/$host/home/." "$2/"
+  if [[ -f $1/hosts/$host/shell.jq ]]; then
+    jq -S -f "$1/hosts/$host/shell.jq" "$1/common/.config/omarchy/shell.json" >"$2/.config/omarchy/shell.json"
+  fi
+}
+stage "$REPO" "$STAGE"
+
+same() { # shell.json Omarchy переписує сама, тож порівнюємо зміст, а не порядок ключів
+  [[ -f $2 ]] || return 1
+  if [[ $1 == *.json ]]; then cmp -s <(jq -S . "$1") <(jq -S . "$2"); else cmp -s "$1" "$2"; fi
+}
+changed() { (cd "$STAGE" && find . -type f -printf '%P\n' | sort) | while read -r f; do same "$STAGE/$f" "$HOME/$f" || echo "$f"; done; }
+toggles() { (cd "$HOME/.local/state/omarchy/toggles/hypr" 2>/dev/null && ls ./*.lua) | sed 's|^\./||; s|\.lua$||' | grep -vx flags || true; }
+missing() { cat "$REPO/packages/common.txt" "$REPO/packages/$host.txt" 2>/dev/null | sort -u | while read -r p; do [[ -z $p ]] || pacman -Qq "$p" >/dev/null 2>&1 || echo "$p"; done; }
+applied() { mkdir -p "$STATE"; git -C "$REPO" rev-parse HEAD >"$STATE/applied"; }
+theme() { cat "$HOME/.local/state/omarchy/current/theme.name" 2>/dev/null || true; }
+icons() { cat "$HOME/.local/state/omarchy/current/icons.name" 2>/dev/null || echo papercraft; } # стандартний набір ніде не записаний
+
+case ${1:-} in
+diff)
+  while read -r f; do
+    [[ -n $f ]] || continue
+    if [[ -f $HOME/$f ]]; then diff -u --label "комп'ютер/$f" --label "репо/$f" "$HOME/$f" "$STAGE/$f" || true
+    else echo "Немає на комп'ютері: $f"; fi
+  done <<<"$(changed)"
+  [[ $(theme) == "$(<"$REPO/common.theme")" ]] || echo "Тема: $(theme) → $(<"$REPO/common.theme")"
+  [[ $(icons) == "$(<"$REPO/common.icons")" ]] || echo "Іконки: $(icons) → $(<"$REPO/common.icons")"
+  diff <(toggles) "$REPO/common.toggles" || true
+  ;;
+save)
+  while read -r f; do
+    [[ -n $f && -f $HOME/$f ]] || continue
+    if [[ -f $REPO/hosts/$host/home/$f ]]; then cp "$HOME/$f" "$REPO/hosts/$host/home/$f"; echo "$host: $f"
+    elif [[ $host == pc ]]; then cp "$HOME/$f" "$REPO/common/$f"; echo "спільне: $f"
+    else echo "пропущено (спільне зберігається лише з ПК): $f"; fi
+  done <<<"$(changed)"
+  if [[ $host == pc ]]; then theme >"$REPO/common.theme"; icons >"$REPO/common.icons"; toggles >"$REPO/common.toggles"; fi
+  git -C "$REPO" status -s
+  ;;
+apply)
+  list=$(changed) want_theme=$(<"$REPO/common.theme") want_icons=$(<"$REPO/common.icons") want_toggles=$(<"$REPO/common.toggles")
+  # --since <коміт>: лише те, що змінилося в репо після нього; решту локальних правок не чіпати.
+  if [[ ${2:-} == --since ]]; then
+    mkdir "$WORK/old"; git -C "$REPO" archive "$3" | tar -x -C "$WORK/old"
+    stage "$WORK/old" "$WORK/oldstage"
+    list=$(while read -r f; do [[ -z $f ]] || same "$STAGE/$f" "$WORK/oldstage/$f" || echo "$f"; done <<<"$list")
+    [[ $want_theme != "$(<"$WORK/old/common.theme")" ]] || want_theme=$(theme)
+    [[ $want_icons != "$(cat "$WORK/old/common.icons" 2>/dev/null)" ]] || want_icons=$(icons)
+    [[ $want_toggles != "$(<"$WORK/old/common.toggles")" ]] || want_toggles=$(toggles)
+  fi
+  # Без змін копію не робимо: інакше restore повернув би порожню.
+  if [[ -z $list && $(theme) == "$want_theme" && $(icons) == "$want_icons" && $(toggles) == "$want_toggles" ]]; then
+    applied; echo "Уже збігається з репо."; exit 0
+  fi
+  backup="$BACKUPS/$(date +%Y%m%d-%H%M%S)"
+  while [[ -e $backup ]]; do sleep 1; backup="$BACKUPS/$(date +%Y%m%d-%H%M%S)"; done
+  mkdir -p "$backup/files"
+  theme >"$backup/theme"; icons >"$backup/icons"; toggles >"$backup/toggles"; : >"$backup/new"
+  while read -r f; do
+    [[ -n $f ]] || continue
+    if [[ -e $HOME/$f ]]; then (cd "$HOME" && cp -a --parents "$f" "$backup/files/"); else echo "$f" >>"$backup/new"; fi
+  done <<<"$list"
+  # hyprland.lua останнім: Hyprland перечитує файли на льоту, і модулі мають уже бути на місці.
+  { grep -vx '.config/hypr/hyprland.lua' <<<"$list" || true; grep -x '.config/hypr/hyprland.lua' <<<"$list" || true; } | while read -r f; do
+    [[ -n $f ]] || continue
+    mkdir -p "$(dirname "$HOME/$f")"
+    cp "$STAGE/$f" "$HOME/$f.omarchy-config.tmp" && mv "$HOME/$f.omarchy-config.tmp" "$HOME/$f"
+    echo "✓ $f"
+  done
+  # Кнопка «Download Video» у Chrome запускає нашу обгортку.
+  host_json="$HOME/.config/google-chrome/NativeMessagingHosts/com.omarchy.ytdlp.json"
+  if [[ -f $host_json && $(jq -r .path "$host_json") != "$HOME/.local/bin/ytdlp-host-once" ]]; then
+    (cd "$HOME" && cp -a --parents "${host_json#"$HOME"/}" "$backup/files/")
+    jq --arg p "$HOME/.local/bin/ytdlp-host-once" '.path=$p' "$host_json" >"$STAGE/ytdlp.json" && cp "$STAGE/ytdlp.json" "$host_json"
+  fi
+  echo "Копія замінених файлів: $backup"
+  ;;&
+restore)
+  backup="$BACKUPS/${2:-$(ls "$BACKUPS" | tail -1)}"
+  [[ -d $backup/files ]] || { echo "Немає копії: $backup" >&2; exit 1; }
+  cp -a "$backup/files/." "$HOME/"
+  while read -r f; do [[ -n $f ]] && rm -f "${HOME:?}/$f"; done <"$backup/new"
+  want_theme=$(<"$backup/theme") want_icons=$(cat "$backup/icons" 2>/dev/null || icons) want_toggles=$(<"$backup/toggles") list=.config/omarchy/shell.json
+  # Це була копія перед видаленням: налаштування знову стоять, тож і сервіси, і межа — як до нього.
+  if [[ -f $backup/baseline ]]; then
+    cp "$backup/baseline" "$STATE/baseline"; cp "$backup/applied" "$STATE/applied" 2>/dev/null || true
+    systemctl --user daemon-reload || true
+    while read -r u; do [[ -z $u ]] || systemctl --user enable --now "$u" || true; done <"$backup/units"
+  fi
+  echo "Повернуто з $backup"
+  ;;&
+uninstall)
+  # Копії після останнього видалення, від найстарішої: перша згадка файлу — це те, що було до нас.
+  baseline=$(cat "$STATE/baseline" 2>/dev/null || true) all=()
+  while read -r b; do [[ -n $b && $b > $baseline ]] && all+=("$b"); done < <(ls "$BACKUPS" 2>/dev/null)
+  ((${#all[@]})) || { echo "Видаляти нічого: копій попередніх налаштувань немає."; exit 1; }
+  first="$BACKUPS/${all[0]}"; mkdir -p "$WORK/orig"; : >"$WORK/gone"; : >"$WORK/seen"
+  for b in "${all[@]}"; do
+    (cd "$BACKUPS/$b/files" && find . \( -type f -o -type l \) -printf '%P\n') | sort >"$WORK/had"
+    grep -vxFf "$WORK/seen" "$WORK/had" >"$WORK/take" || true
+    while read -r f; do (cd "$BACKUPS/$b/files" && cp -a --parents "$f" "$WORK/orig/"); done <"$WORK/take"
+    grep -v '^$' "$BACKUPS/$b/new" | grep -vxFf "$WORK/seen" >"$WORK/add" || true
+    cat "$WORK/add" >>"$WORK/gone"; cat "$WORK/take" "$WORK/add" >>"$WORK/seen"
+  done
+  echo "Повернеться як було: $(grep -vxFcf "$WORK/gone" "$WORK/seen" || true) файлів. Приберуться додані: $(wc -l <"$WORK/gone")."
+  echo "Програми лишаться встановленими. Передумаєте — ./sync restore."
+  [[ $(ask "Видалити ці налаштування? [т/н] ") =~ ^[тТyYдД] ]] || { echo "Скасовано."; exit 1; }
+  backup="$BACKUPS/$(date +%Y%m%d-%H%M%S)"
+  while [[ -e $backup ]]; do sleep 1; backup="$BACKUPS/$(date +%Y%m%d-%H%M%S)"; done
+  mkdir -p "$backup/files"
+  theme >"$backup/theme"; icons >"$backup/icons"; toggles >"$backup/toggles"; : >"$backup/new"; : >"$backup/units"
+  echo "$baseline" >"$backup/baseline"; cp "$STATE/applied" "$backup/applied" 2>/dev/null || true
+  while read -r f; do
+    if [[ -e $HOME/$f ]]; then (cd "$HOME" && cp -a --parents "$f" "$backup/files/"); else echo "$f" >>"$backup/new"; fi
+  done <"$WORK/seen"
+  # Сервіси, які поставили ми, спершу зупиняємо: без файлу їх уже не вимкнути.
+  while read -r u; do
+    if systemctl --user is-enabled --quiet "$u" 2>/dev/null; then echo "$u" >>"$backup/units"; systemctl --user disable --now "$u" || true
+    else systemctl --user stop "$u" 2>/dev/null || true; fi
+  done < <(sed -nE 's#^\.config/systemd/user/([^/]+\.(service|timer))$#\1#p' "$WORK/gone")
+  # Спершу старі файли, потім зайві геть: Hyprland перечитує їх на льоту.
+  cp -a "$WORK/orig/." "$HOME/"
+  while read -r f; do
+    rm -f "${HOME:?}/$f"; (cd "$HOME" && rmdir -p --ignore-fail-on-non-empty "$(dirname "$f")" 2>/dev/null) || true
+  done <"$WORK/gone"
+  want_theme=$(<"$first/theme") want_icons=$(cat "$first/icons" 2>/dev/null || echo papercraft) want_toggles=$(<"$first/toggles")
+  list=$(printf '%s\n' .config/omarchy/shell.json; cat "$WORK/seen")
+  basename "$backup" >"$STATE/baseline"; rm -f "$STATE/applied"
+  echo "Видалено. Копія того, що було щойно: $backup"
+  ;;&
+apply | restore | uninstall)
+  if grep -q '^\.config/systemd/user/' <<<"$list"; then systemctl --user daemon-reload || true; fi
+  if [[ -z ${HYPRLAND_INSTANCE_SIGNATURE:-} ]]; then # запуск через SSH
+    HYPRLAND_INSTANCE_SIGNATURE=$(hyprctl instances -j 2>/dev/null | jq -r '.[0].instance // empty') || true
+    WAYLAND_DISPLAY=$(hyprctl instances -j 2>/dev/null | jq -r '.[0].wl_socket // empty') || true
+    export HYPRLAND_INSTANCE_SIGNATURE WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS=${DBUS_SESSION_BUS_ADDRESS:-unix:path=$XDG_RUNTIME_DIR/bus}
+  fi
+  [[ -n $HYPRLAND_INSTANCE_SIGNATURE ]] || { echo "Hyprland не запущено: решта застосується після входу."; exit 0; }
+  for t in $(toggles); do grep -qx "$t" <<<"$want_toggles" || omarchy-hyprland-toggle "$t" off; done
+  for t in $want_toggles; do toggles | grep -qx "$t" || omarchy-hyprland-toggle "$t" on; done
+  [[ -z $want_theme || $(theme) == "$want_theme" ]] || omarchy-theme-set "$want_theme"
+  # Набір міг змінитися й без зміни назви: тоді його перемальовуємо.
+  if [[ $(icons) != "$want_icons" ]] || grep -q '^\.config/omarchy/icons/' <<<"$list"; then
+    omarchy-icons-set "$want_icons" || echo "Набір іконок «$want_icons» не поставлено."
+  fi
+  hyprctl reload >/dev/null
+  if grep -qE '^\.config/omarchy/(shell\.json|language|extensions/|plugins/)' <<<"$list"; then
+    omarchy-restart-shell || echo "Панель не перезапущено (екран заблоковано?). Після розблокування: omarchy restart shell"
+  fi
+  errors=$(hyprctl configerrors | grep -v '^\s*$' || true)
+  [[ -z $errors || $errors == "no errors" ]] || { echo "Помилки Hyprland:"; echo "$errors"; echo "Повернути як було: ./sync restore"; exit 1; }
+  [[ $1 != apply ]] || applied
+  echo "Готово, помилок Hyprland немає."
+  ;;
+setup)
+  todo=()
+  echo; echo "── Програми"
+  list=$(missing)
+  if [[ -z $list ]]; then echo "Усе встановлено."
+  else
+    omarchy-pkg-add $list || true
+    list=$(missing); [[ -z $list ]] || todo+=("Не встановлено: $(tr '\n' ' ' <<<"$list")— спробувати ще: ./sync setup")
+  fi
+
+  echo; echo "── Налаштування"
+  "$REPO/sync" apply || { echo "Зупинено: налаштування не поставлено повністю. Повернути як було: ./sync restore" >&2; exit 1; }
+
+  echo; echo "── Сервіси"
+  systemctl --user daemon-reload || true
+  for u in "$REPO/hosts/$host/home/.config/systemd/user"/*.{service,timer}; do
+    [[ -f $u ]] && grep -q '^\[Install\]' "$u" || continue
+    name=$(basename "$u")
+    # «# setup-check:» — умова, без якої сервіс не запрацює; «# setup-hint:» — що для цього зробити.
+    check=$(sed -n 's/^# setup-check: //p' "$u")
+    if [[ -n $check ]] && ! bash -c "$check" </dev/null >/dev/null 2>&1; then
+      echo "– $name: пропущено"; todo+=("$name: $(sed -n 's/^# setup-hint: //p' "$u")")
+    elif systemctl --user enable --now "$name"; then echo "✓ $name"
+    else echo "✗ $name"; todo+=("$name не запустився: journalctl --user -u $name"); fi
+  done
+
+  # Інакше автооновлення вважало б запис про цей комп'ютер чужою незакоміченою зміною.
+  if [[ -n $(git -C "$REPO" status --porcelain -- "hosts/$host" "packages/$host.txt") ]]; then
+    echo; echo "── Запис про комп'ютер у репо"
+    if git -C "$REPO" add -- "hosts/$host" "packages/$host.txt" &&
+      git -C "$REPO" commit -q -m "Комп'ютер $host: $(uname -n)" -- "hosts/$host" "packages/$host.txt" && git -C "$REPO" push -q; then echo "✓ запушено"
+    else todo+=("Запушити запис про цей комп'ютер: git push у $REPO"); fi
+  fi
+
+  echo; echo "Готово: цей комп'ютер — «$host»."
+  if ((${#todo[@]})); then echo "Лишилося:"; printf '  • %s\n' "${todo[@]}"; echo "Після цього можна знову запустити ./sync setup."; fi
+  echo "Паролі, SSH-ключі та входи в програми в репо не зберігаються: їх треба налаштувати окремо."
+  ;;
+auto)
+  [[ $host != pc ]] || { echo "ПК — еталон: він віддає налаштування, а не забирає." >&2; exit 1; }
+  timer=omarchy-config-sync.timer
+  case ${2:-} in
+  on) systemctl --user daemon-reload; systemctl --user enable --now "$timer"; exit ;;
+  off) systemctl --user disable --now "$timer"; exit ;;
+  esac
+  mkdir -p "$STATE"
+  exec 9>"$STATE/lock"; flock -n 9 || exit 0
+  notify() { echo "$1: $2"; omarchy-notification-send --app-name "Налаштування Omarchy" -u "${3:-normal}" "$1" "$2" 9>&- || true; }
+  warn_once() { # <ключ> <заголовок> <текст>: про ту саму проблему — один раз
+    [[ $(cat "$STATE/warned" 2>/dev/null) == "$1" ]] || { notify "$2" "$3"; echo "$1" >"$STATE/warned"; }
+  }
+  git() { command git -C "$REPO" "$@"; }
+  [[ -f $STATE/applied ]] || applied
+  old=$(<"$STATE/applied")
+
+  if ! err=$(LC_ALL=C GIT_TERMINAL_PROMPT=0 timeout 60 git -C "$REPO" fetch --quiet 2>&1); then
+    echo "GitHub недоступний: $err"
+    # Немає мережі — звичайна річ для ноутбука. Інше (наприклад, вхід у gh) саме не мине.
+    [[ -z $err ]] || grep -qiE 'resolve host|connect|timed out|unreachable|reset' <<<"$err" ||
+      warn_once "fetch $(date +%F)" "Автооновлення не працює" "Не вдається забрати зміни з GitHub: ${err##*$'\n'}"
+    exit 0
+  fi
+  new=$(git rev-parse '@{u}')
+  if [[ $new == "$old" || $new == "$(cat "$STATE/failed" 2>/dev/null)" ]] || git merge-base --is-ancestor "$new" "$old"; then exit 0; fi
+  # Екран заблоковано або ніхто не ввійшов: панель не перезапустити, тож наступного разу.
+  locked=0; omarchy-hyprland-session-locked || locked=$?
+  ((locked == 1)) || { echo "Є нове, чекаю розблокованого екрана."; exit 0; }
+  if [[ -n $(git status --porcelain -uno) ]] || ! git merge --quiet --ff-only '@{u}'; then
+    warn_once "$new" "Нові налаштування не поставлено" "У ~/Projects/omarchy-config на цьому комп'ютері є власні зміни. Закоміть і запуш їх або скасуй."
+    exit 0
+  fi
+
+  hypr_errors() { hyprctl configerrors | grep -v '^\s*$' | grep -vx 'no errors' || true; }
+  before=$(hypr_errors) last=$(ls "$BACKUPS" 2>/dev/null | tail -1)
+  what=$(git log --reverse --format='• %s' "$old..HEAD" | tail -5)
+  # Після оновлення репо запускаємо вже нову версію цього скрипта.
+  if "$REPO/sync" apply --since "$old" 9>&-; then
+    rm -f "$STATE/failed" "$STATE/warned"
+    # Немає нової копії — отже, коміт цього комп'ютера не стосувався.
+    [[ $(ls "$BACKUPS" 2>/dev/null | tail -1) == "$last" ]] || notify "Налаштування оновлено з ПК" "$what"
+  elif [[ -n $before ]]; then
+    applied; notify "Налаштування оновлено, але Hyprland має помилки" "Вони були й до оновлення. Подивитися: hyprctl configerrors" critical
+  else
+    echo "$new" >"$STATE/failed"
+    backup=$(ls "$BACKUPS" 2>/dev/null | tail -1)
+    if [[ $backup == "$last" ]]; then notify "Нові налаштування не поставлено" "Нічого не змінено. Подробиці: journalctl --user -u omarchy-config-sync" critical
+    elif "$REPO/sync" restore "$backup" 9>&-; then notify "Нові налаштування з помилкою" "Повернув попередні. Подробиці: journalctl --user -u omarchy-config-sync" critical
+    else notify "Нові налаштування з помилкою" "Повернути попередні повністю не вдалося: ./sync restore $backup" critical; fi
+    exit 1
+  fi
+  ;;
+packages)
+  list=$(missing)
+  if [[ -z $list ]]; then echo "Усе встановлено."; else echo "Бракує:"; echo "$list"; echo; echo "Встановити: sudo pacman -S --needed" $list; fi
+  ;;
+status) # для вікна ./install
+  missing_list=$(missing | tr '\n' ' ')
+  printf '%s\n' "host=$host" "installed=$([[ -f $STATE/applied ]] && echo 1 || echo 0)" "backups=$(ls "$BACKUPS" 2>/dev/null | wc -l)" \
+    "commit=$(git -C "$REPO" rev-parse HEAD)" "missing=$missing_list"
+  ;;
+*) sed -n '2,10s/^# \{0,1\}//p' "$0"; exit 1 ;;
+esac

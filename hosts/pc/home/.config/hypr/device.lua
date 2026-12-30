@@ -1,0 +1,1 @@
+-- Settings of the desktop PC only. Monitors are set from the monitor panel.

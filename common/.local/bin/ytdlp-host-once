@@ -1,0 +1,134 @@
+#!/bin/bash
+# Wrapper for Omarchy's "Download Video" Chrome button:
+#  - a second click on a video that is still downloading is ignored;
+#  - a toast says what is being downloaded;
+#  - files are named after the video, and a different video with the same title
+#    is saved as "Title (2)" instead of being skipped.
+set -uo pipefail
+
+export OMARCHY_PATH="${OMARCHY_PATH:-/usr/share/omarchy}"
+export PATH="$OMARCHY_PATH/bin:/usr/local/bin:/usr/bin:$PATH"
+HOST="$OMARCHY_PATH/bin/omarchy-chromium-ytdlp-host"
+SELF=$(realpath -- "${BASH_SOURCE[0]}")
+VIDEOS="${OMARCHY_YTDLP_DIR:-$HOME/Videos}"
+LOCKS="${XDG_RUNTIME_DIR:-$HOME/.cache}/ytdlp-host-once"
+STATE="${XDG_STATE_HOME:-$HOME/.local/state}/ytdlp-host-once"
+NAMES="$STATE/names.tsv" # video key <tab> file name without extension
+
+lock_path() { printf '%s/%s' "$LOCKS" "$(printf '%s' "$1" | sha256sum | cut -c1-32)"; }
+
+# Repeated clicks get one toast, not one each.
+already_running() {
+  exec 8>"$LOCKS/toast"
+  flock -n 8 || exit 0
+  omarchy-notification-send -t 4000 "Відео вже завантажується" "Зачекайте, повторно натискати не потрібно" 7>&- 8>&- 9>&-
+  sleep 4
+  exit 0
+}
+
+# Toast with the title, length, quality and size of what is being downloaded.
+announce() {
+  local info=$1 title details size ua media
+  title=$(jq -r '(.title // "Відео") | gsub("[[:cntrl:]]"; " ") | .[0:60]' <<<"$info") || return 0
+  size=$(jq -r '(.filesize // .filesize_approx // empty) | floor' <<<"$info")
+  if [[ -z $size ]]; then
+    media=$(jq -r '.url // empty' <<<"$info")
+    ua=$(jq -r '.http_headers["User-Agent"] // empty' <<<"$info")
+    [[ $media =~ ^https?:// ]] && size=$(curl -sIL -m 10 --proto '=http,https' -A "$ua" -- "$media" |
+      tr -d '\r' | awk 'tolower($1)=="content-length:"{n=$2} END{print n}')
+  fi
+  details=$(jq -r '[.duration_string, (if .height then "\(.height)p" else empty end)] | map(select(.)) | join(" · ")' <<<"$info")
+  [[ $size =~ ^[0-9]+$ ]] && ((size >= 1048576)) && details+="${details:+ · }$((size / 1048576)) МБ"
+  omarchy-notification-send -t 8000 "Завантаження почалося" "«$title»${details:+ — $details}"
+}
+
+# Print the file name (without extension) for a video. The same video keeps the
+# name it was given before; another video never takes a name that is in use.
+pick_name() {
+  local key=$1 title=$2 mine name n=1
+  mkdir -p "$STATE"
+  (
+    flock 7
+    touch "$NAMES"
+    mine=$(K=$key awk -F'\t' '$1==ENVIRON["K"]{s=$2} END{print s}' "$NAMES")
+    if [[ -n $mine && $(N=$mine awk -F'\t' '$2==ENVIRON["N"]{k=$1} END{print k}' "$NAMES") == "$key" ]]; then
+      printf '%s' "$mine"
+      exit 0
+    fi
+    name=$title
+    while compgen -G "$(printf '%q' "$VIDEOS/$name")".* >/dev/null; do
+      name="$title ($((++n)))"
+    done
+    printf '%s\t%s\n' "$key" "$name" >>"$NAMES"
+    printf '%s' "$name"
+  ) 7>"$STATE/names.lock"
+}
+
+# Run Omarchy's own downloader, changing only the output file name.
+run_host() {
+  local url=$1 name=$2
+  if [[ -n $name ]]; then
+    (
+      # shellcheck disable=SC1090
+      source "$HOST"
+      declare -F download_url >/dev/null || exec "$HOST" --download "$url"
+      OUT="${name//%/%%}.%(ext)s"
+      yt-dlp() {
+        local args=() a
+        for a in "$@"; do
+          [[ $a == '%(title)s.%(ext)s' ]] && a=$OUT
+          args+=("$a")
+        done
+        command yt-dlp "${args[@]}"
+      }
+      download_url "$url"
+    )
+  else
+    "$HOST" --download "$url"
+  fi
+}
+
+if [[ ${1:-} == "--download" ]]; then
+  url=${2:?}
+  mkdir -p "$LOCKS"
+
+  # Locks stay with this process only (children get them closed), so an app
+  # opened from the finished toast can't keep holding them.
+  exec 9>"$(lock_path "$url")"
+  flock -n 9 || already_running
+  omarchy-notification-send -t 4000 "Шукаю відео…" "Завантаження зараз почнеться" 9>&- || true
+
+  name=""
+  {
+    IFS= read -r info
+    IFS= read -r title
+  } < <(timeout 60 yt-dlp --no-playlist --playlist-items 1 --simulate --quiet --no-warnings --no-exec \
+    --no-exec-before-download --socket-timeout 15 -o '%(title).200B' \
+    --print '%(.{id,extractor_key,title,duration_string,height,filesize,filesize_approx,url,http_headers,playlist_id,playlist_count})j' \
+    --print filename -- "$url" 2>/dev/null 9>&-)
+
+  # No info: Omarchy's host will report the error itself.
+  if [[ -n ${info:-} ]]; then
+    # A page with several videos keeps Omarchy's own naming.
+    if [[ -n ${title:-} && $title != */* ]] && jq -e '.playlist_id == null or .playlist_count == 1' <<<"$info" >/dev/null; then
+      key=$(jq -r '"\(.extractor_key):\(.id)" | gsub("[[:cntrl:]]"; "")' <<<"$info")
+      # The same video can be open under another address.
+      exec 7>"$(lock_path "$key")"
+      flock -n 7 || already_running
+      name=$(pick_name "$key" "$title" 9>&-)
+    fi
+    announce "$info" 7>&- 9>&- &
+  fi
+
+  run_host "$url" "$name" 7>&- 9>&-
+  exit 0
+fi
+
+# Native messaging frame: 4-byte little-endian length, then JSON.
+length=$(head -c4 | od -An -v -tu4 --endian=little | tr -d ' ')
+[[ -n $length ]] && ((length > 0)) || exit 0
+payload=$(head -c "$length")
+printf '\x02\x00\x00\x00{}'
+url=$(jq -r '.url // empty' 2>/dev/null <<<"$payload")
+[[ $url =~ ^https?:// ]] || exit 0
+setsid -f "$SELF" --download "$url" </dev/null >/dev/null 2>&1
