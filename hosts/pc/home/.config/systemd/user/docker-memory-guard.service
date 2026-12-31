@@ -1,0 +1,14 @@
+# setup-check: docker info
+# setup-hint: потрібен запущений docker і користувач у групі docker
+[Unit]
+Description=Limit the memory of docker containers started without a limit
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=%h/.local/bin/docker-memory-guard
+Restart=always
+RestartSec=5
+MemoryMax=200M
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,77 @@
+#!/usr/bin/env python3
+"""Gives docker containers started without a memory limit one, so that they
+cannot take the memory of the whole computer. Run by docker-memory-guard.service.
+
+Containers live outside the limits of the agents that start them. Four parallel
+3D captures (headless Chrome, 4 GB each) froze the desktop twice on 2026-12-31.
+
+One container gets at most EACH, all of them together at most POOL, and at least
+RESERVE of the memory available at that moment stays free. When nothing is left
+a container gets LEAST: it may be killed, but alone. Containers that have a limit
+and those of docker compose are left as they are.
+
+What it did: journalctl --user -u docker-memory-guard
+"""
+import json
+import os
+import subprocess
+import sys
+
+MB = 1024 * 1024
+
+
+def size(name, default):
+    return int(os.environ.get("DOCKER_GUARD_" + name, default)) * MB
+
+
+EACH, POOL = size("EACH_MB", 5120), size("POOL_MB", 10240)
+RESERVE, LEAST = size("RESERVE_MB", 3072), size("LEAST_MB", 512)
+given = {}  # container id -> limit set here
+
+
+def docker(*args):
+    return subprocess.run(["docker", *args], capture_output=True, text=True)
+
+
+def available():
+    with open("/proc/meminfo") as f:
+        for line in f:
+            if line.startswith("MemAvailable:"):
+                return int(line.split()[1]) * 1024
+    return 0
+
+
+def guard(cid):
+    out = docker("inspect", "--type", "container", cid)
+    if out.returncode:
+        return  # already gone
+    info = json.loads(out.stdout)[0]
+    labels = info["Config"].get("Labels") or {}
+    if info["HostConfig"]["Memory"] or "com.docker.compose.project" in labels:
+        return
+    running = docker("ps", "-q", "--no-trunc")
+    if running.returncode == 0:
+        alive = set(running.stdout.split())
+        for old in [c for c in given if c not in alive]:
+            del given[old]
+    limit = max(LEAST, min(EACH, POOL - sum(given.values()), available() - RESERVE))
+    # Equal values mean no swap: over the limit the container is killed at once
+    # instead of slowing everything down.
+    out = docker("update", "--memory", str(limit), "--memory-swap", str(limit), cid)
+    name = info["Name"].lstrip("/")
+    if out.returncode == 0:
+        given[cid] = limit
+        print(f"{name}: limit {limit // MB} MB, {len(given)} guarded, {sum(given.values()) // MB} MB in all", flush=True)
+    elif docker("inspect", "--type", "container", cid).returncode == 0:
+        print(f"{name}: no limit set: {out.stderr.strip()}", file=sys.stderr, flush=True)
+
+
+# Subscribe first, so that nothing started in between is missed.
+events = subprocess.Popen(
+    ["docker", "events", "--filter", "type=container", "--filter", "event=start", "--format", "{{.Actor.ID}}"],
+    stdout=subprocess.PIPE, text=True)
+for cid in docker("ps", "-q", "--no-trunc").stdout.split():
+    guard(cid)
+for line in events.stdout:
+    guard(line.strip())
+sys.exit(1)  # docker stopped; systemd starts this again
